@@ -1,280 +1,302 @@
-import json
 import os
-import queue
-import threading
+import re
 import time
-from flask import Flask
-import telebot
+import logging
+import subprocess
+import threading
+import requests
+import yt_dlp
+from flask import Flask, jsonify
+from telegram import Update
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters,
+)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8956783825:AAHS01rPwSdVztYF-k1jfdk9zGIBnfTqcgw")
-ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
-ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
+# إعداد السجلات
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-DATA_FILE = "series_state.json"
-MAX_BATCH_VIDEOS = 100
+# =========================
+# إعداد التوكنات والمجلدات
+# =========================
+# ضع BOT_TOKEN في متغيرات البيئة على الاستضافة المجانية (أو استبدل القيمة الافتراضية للتجربة)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE")
+# اختياري: ضع ADMIN_ID (رقم حسابك في تيليجرام) لقصر استخدام البوت عليك فقط
+ADMIN_ID = os.environ.get("ADMIN_ID")
 
-bot = telebot.TeleBot(BOT_TOKEN)
-app = Flask(__name__)
+DOWNLOAD_DIR = "downloads"
+COVERS_DIR = "covers"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+os.makedirs(COVERS_DIR, exist_ok=True)
 
-state_lock = threading.Lock()
-job_queue = queue.Queue()
+# حالات المحادثة
+ASK_URL, ASK_SERIES, ASK_EPISODE, ASK_COVER = range(4)
+
+# =========================
+# سيرفر خفيف لإبقاء البوت نشطاً (/ping)
+# =========================
+web_app = Flask(__name__)
 
 
-@app.route("/")
-def home():
-    return "Batch Video Numbering Bot (up to 100 videos) is alive!", 200
+@web_app.route("/")
+@web_app.route("/ping")
+def ping():
+    return jsonify({"status": "alive", "timestamp": int(time.time())}), 200
 
 
-def safe_send_message(chat_id, text, reply_to_message_id=None):
-    try:
-        return bot.send_message(
-            chat_id,
-            text,
-            reply_to_message_id=reply_to_message_id,
-        )
-    except Exception:
+def run_keep_alive_server():
+    port = int(os.environ.get("PORT", 8080))
+    web_app.run(host="0.0.0.0", port=port, use_reloader=False)
+
+
+# =========================
+# دوال المعالجة والتنزيل
+# =========================
+def sanitize_filename(name: str) -> str:
+    return re.sub(r'[\\/*?:"<>|]', "_", name).strip() or "Episode"
+
+
+def is_authorized(user_id: int) -> bool:
+    if not ADMIN_ID:
+        return True
+    return str(user_id) == str(ADMIN_ID)
+
+
+def prepare_cover(cover_input: str | None, ep_str: str) -> str | None:
+    if not cover_input or cover_input.strip().lower() in {"لا", "no", "skip", "-"}:
         return None
 
+    cover_input = cover_input.strip()
+    if cover_input.startswith(("http://", "https://")):
+        cover_path = os.path.join(COVERS_DIR, f"cover_ep_{ep_str}.jpg")
+        resp = requests.get(cover_input, timeout=25)
+        resp.raise_for_status()
+        with open(cover_path, "wb") as f:
+            f.write(resp.content)
+        return cover_path
 
-def load_state():
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return {
-                    "series": data.get("series", "أمنية حب"),
-                    "next_ep": int(data.get("next_ep", 1)),
-                    "quality": data.get("quality", "HD"),
-                }
-        except Exception:
-            pass
-    return {
-        "series": "أمنية حب",
-        "next_ep": 1,
-        "quality": "HD",
+    if os.path.exists(cover_input):
+        return cover_input
+
+    raise FileNotFoundError("رابط أو ملف الغلاف غير صالح.")
+
+
+def embed_cover_and_metadata(
+    input_video: str,
+    output_video: str,
+    cover_path: str | None,
+    title: str,
+    ep_str: str,
+):
+    cmd = ["ffmpeg", "-y", "-i", input_video]
+
+    if cover_path:
+        cmd.extend(["-i", cover_path])
+
+    cmd.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy"])
+
+    if cover_path:
+        cmd.extend([
+            "-map", "1:v:0",
+            "-c:v:1", "mjpeg",
+            "-disposition:v:1", "attached_pic",
+        ])
+
+    cmd.extend([
+        "-metadata", f"title={title}",
+        "-metadata", f"episode_sort={ep_str}",
+        "-metadata", f"track={ep_str}",
+        "-metadata", f"comment=Episode {ep_str}",
+        output_video,
+    ])
+
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def download_and_package_episode(
+    url: str,
+    series_name: str,
+    episode_num: str,
+    cover_input: str | None,
+) -> str:
+    ep_str = f"{int(episode_num):02d}" if episode_num.isdigit() else episode_num
+    safe_series = sanitize_filename(series_name)
+    base_name = sanitize_filename(f"{safe_series} - EP{ep_str}")
+
+    raw_video = os.path.join(DOWNLOAD_DIR, f"{base_name}_raw.mp4")
+    final_video = os.path.join(DOWNLOAD_DIR, f"{base_name}.mp4")
+
+    ydl_opts = {
+        "outtmpl": raw_video,
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
     }
 
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
 
-def save_state(state_data):
+    cover_path = prepare_cover(cover_input, ep_str)
+    embed_cover_and_metadata(
+        input_video=raw_video,
+        output_video=final_video,
+        cover_path=cover_path,
+        title=f"{safe_series} - الحلقة {ep_str}",
+        ep_str=ep_str,
+    )
+
+    if os.path.exists(raw_video):
+        os.remove(raw_video)
+
+    if cover_path and cover_path.startswith(COVERS_DIR) and os.path.exists(cover_path):
+        os.remove(cover_path)
+
+    return final_video
+
+
+# =========================
+# أوامر ومحاورات البوت
+# =========================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update.effective_user.id):
+        await update.message.reply_text("عذراً، هذا البوت خاص.")
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        "أهلاً بك! أرسل الآن **رابط الحلقة المباشر** (`mp4` أو `m3u8`):\n"
+        "أو أرسل /cancel للإلغاء."
+    )
+    return ASK_URL
+
+
+async def receive_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    url = (update.message.text or "").strip()
+    if not url.startswith(("http://", "https://")):
+        await update.message.reply_text("يرجى إرسال رابط صحيح يبدأ بـ http:// أو https://")
+        return ASK_URL
+
+    context.user_data["url"] = url
+    await update.message.reply_text("اكتب **اسم العمل / المسلسل** (مثال: ون بيس):")
+    return ASK_SERIES
+
+
+async def receive_series(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    series = (update.message.text or "").strip()
+    if not series:
+        await update.message.reply_text("يرجى كتابة اسم العمل:")
+        return ASK_SERIES
+
+    context.user_data["series"] = series
+    await update.message.reply_text("اكتب **رقم الحلقة** (مثال: 12):")
+    return ASK_EPISODE
+
+
+async def receive_episode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    episode = (update.message.text or "").strip()
+    if not episode:
+        await update.message.reply_text("يرجى كتابة رقم الحلقة:")
+        return ASK_EPISODE
+
+    context.user_data["episode"] = episode
+    await update.message.reply_text(
+        "أرسل **غلاف الحلقة** (صورة مرفوعة أو رابط صورة خارجية)،\n"
+        "أو اكتب `لا` للمتابعة بدون غلاف خارجي:"
+    )
+    return ASK_COVER
+
+
+async def receive_cover(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cover_value = None
+
+    if update.message.photo:
+        photo_file = await update.message.photo[-1].get_file()
+        ep_str = context.user_data.get("episode", "00")
+        local_cover = os.path.join(COVERS_DIR, f"tg_cover_{ep_str}_{update.effective_user.id}.jpg")
+        await photo_file.download_to_drive(local_cover)
+        cover_value = local_cover
+    else:
+        cover_value = (update.message.text or "").strip()
+
+    url = context.user_data["url"]
+    series = context.user_data["series"]
+    episode = context.user_data["episode"]
+
+    status_msg = await update.message.reply_text("⏳ جاري تنزيل الحلقة وتجهيز الغلاف والبيانات...")
+
     try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(state_data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        final_path = download_and_package_episode(
+            url=url,
+            series_name=series,
+            episode_num=episode,
+            cover_input=cover_value,
+        )
 
-
-state = load_state()
-
-
-def is_authorized_user(user_id):
-    if ADMIN_ID is None:
-        return True
-    return int(user_id) == ADMIN_ID
-
-
-def is_authorized_message(message):
-    return bool(message.from_user and is_authorized_user(message.from_user.id))
-
-
-def format_ep(num):
-    num_int = int(num)
-    return f"{num_int:02d}" if num_int < 100 else str(num_int)
-
-
-def build_caption(series_name, ep_num, quality):
-    return f"{series_name} — الحلقة ({format_ep(ep_num)}) — الجودة ({quality})"
-
-
-def relay_single_video(chat_id, msg_id, video_obj):
-    with state_lock:
-        ep_num = state["next_ep"]
-        series_name = state["series"]
-        quality_label = state["quality"]
-
-    ep_str = format_ep(ep_num)
-    next_ep_str = format_ep(ep_num + 1)
-    caption = build_caption(series_name, ep_num, quality_label)
-
-    try:
-        bot.send_video(
-            chat_id=chat_id,
-            video=video_obj.file_id,
-            caption=caption,
-            duration=int(video_obj.duration) if getattr(video_obj, "duration", None) else None,
-            width=int(video_obj.width) if getattr(video_obj, "width", None) else None,
-            height=int(video_obj.height) if getattr(video_obj, "height", None) else None,
+        await update.message.reply_video(
+            video=open(final_path, "rb"),
+            caption=f"{series} — الحلقة {episode}",
             supports_streaming=True,
-            timeout=120,
         )
+        await status_msg.edit_text("✅ تم التنزيل والإرسال بنجاح!")
 
-        with state_lock:
-            state["next_ep"] = ep_num + 1
-            save_state(state)
+        if os.path.exists(final_path):
+            os.remove(final_path)
 
-        safe_send_message(
-            chat_id,
-            f"تم تجهيز الحلقة ({ep_str}) — التالية ستكون ({next_ep_str})",
-            reply_to_message_id=msg_id,
-        )
     except Exception as e:
-        safe_send_message(
-            chat_id,
-            f"⚠️ تعذر ترقيم الحلقة ({ep_str}): {str(e)[:200]}",
-            reply_to_message_id=msg_id,
-        )
+        logger.exception("Error during episode processing")
+        await status_msg.edit_text(f"❌ حدث خطأ أثناء التنزيل:\n`{e}`", parse_mode="Markdown")
+
+    finally:
+        if cover_value and str(cover_value).startswith(COVERS_DIR) and os.path.exists(cover_value):
+            os.remove(cover_value)
+        context.user_data.clear()
+
+    return ConversationHandler.END
 
 
-def worker_loop():
-    while True:
-        item = job_queue.get()
-        try:
-            chat_id, msg_id, video_obj = item
-            relay_single_video(chat_id, msg_id, video_obj)
-            time.sleep(0.35)
-        except Exception as e:
-            print(f"Queue worker error: {e}")
-            time.sleep(1)
-        finally:
-            job_queue.task_done()
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("تم الإلغاء. أرسل /start للبدء من جديد.")
+    return ConversationHandler.END
 
 
-@bot.message_handler(commands=["start", "help", "status"])
-def send_welcome(message):
-    if not is_authorized_message(message):
-        return
+def main():
+    if not BOT_TOKEN or BOT_TOKEN == "9290361523:AAHpHGJAd673kpV2x2-yM3_L89PDrZc3ADo":
+        raise ValueError("يرجى تعيين BOT_TOKEN في متغيرات البيئة قبل التشغيل.")
 
-    with state_lock:
-        series_val = state["series"]
-        next_ep_val = format_ep(state["next_ep"])
-        quality_val = state["quality"]
-        current_cap = build_caption(series_val, state["next_ep"], quality_label=quality_val)
+    # تشغيل سيرفر /ping في Thread منفصل لإبقاء الاستضافة المجانية نشطة
+    threading.Thread(target=run_keep_alive_server, daemon=True).start()
 
-    text = (
-        "🎬 بوت ترقيم الفيديوهات دفعة واحدة (حتى 100 فيديو)\n\n"
-        f"📌 المسلسل الحالي: {series_val}\n"
-        f"🔢 الحلقة القادمة: ({next_ep_val})\n"
-        f"🎞 الجودة: ({quality_val})\n"
-        f"📝 الكابشن القادم:\n{current_cap}\n\n"
-        "الأوامر المتاحة:\n"
-        "• /setseries اسم المسلسل\n"
-        "• /setep 1\n"
-        "• /setquality HD\n"
-        "• /status\n\n"
-        "📥 أرسل حتى 100 فيديو دفعة واحدة وسيتم ترقيمها وإرسالها بالترتيب!"
-    )
-    safe_send_message(message.chat.id, text, reply_to_message_id=message.message_id)
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
 
-
-@bot.message_handler(commands=["setseries"])
-def set_series(message):
-    if not is_authorized_message(message):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        safe_send_message(
-            message.chat.id,
-            "⚠️ مثال:\n/setseries أمنية حب",
-            reply_to_message_id=message.message_id,
-        )
-        return
-    with state_lock:
-        state["series"] = parts[1].strip()
-        save_state(state)
-        val = state["series"]
-    safe_send_message(
-        message.chat.id,
-        f"✅ تم تحديث اسم المسلسل إلى: {val}",
-        reply_to_message_id=message.message_id,
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={
+            ASK_URL: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_url)],
+            ASK_SERIES: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_series)],
+            ASK_EPISODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_episode)],
+            ASK_COVER: [
+                MessageHandler(
+                    (filters.PHOTO | (filters.TEXT & ~filters.COMMAND)),
+                    receive_cover,
+                )
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
     )
 
-
-@bot.message_handler(commands=["setep"])
-def set_episode(message):
-    if not is_authorized_message(message):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip().isdigit():
-        safe_send_message(
-            message.chat.id,
-            "⚠️ مثال:\n/setep 1",
-            reply_to_message_id=message.message_id,
-        )
-        return
-    ep_val = int(parts[1].strip())
-    if ep_val < 1:
-        safe_send_message(
-            message.chat.id,
-            "⚠️ رقم الحلقة يجب أن يكون 1 أو أكثر.",
-            reply_to_message_id=message.message_id,
-        )
-        return
-    with state_lock:
-        state["next_ep"] = ep_val
-        save_state(state)
-    safe_send_message(
-        message.chat.id,
-        f"✅ تم ضبط الحلقة القادمة لتكون: ({format_ep(ep_val)})",
-        reply_to_message_id=message.message_id,
-    )
-
-
-@bot.message_handler(commands=["setquality"])
-def set_quality(message):
-    if not is_authorized_message(message):
-        return
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        safe_send_message(
-            message.chat.id,
-            "⚠️ مثال:\n/setquality HD",
-            reply_to_message_id=message.message_id,
-        )
-        return
-    with state_lock:
-        state["quality"] = parts[1].strip()
-        save_state(state)
-        val = state["quality"]
-    safe_send_message(
-        message.chat.id,
-        f"✅ تم تحديث الجودة إلى: ({val})",
-        reply_to_message_id=message.message_id,
-    )
-
-
-@bot.message_handler(content_types=["video"])
-def handle_video(message):
-    if not is_authorized_message(message):
-        return
-    if not message.video:
-        return
-
-    if job_queue.qsize() >= MAX_BATCH_VIDEOS:
-        safe_send_message(
-            message.chat.id,
-            f"⚠️ الطابور ممتلئ حالياً (الحد الأقصى {MAX_BATCH_VIDEOS} فيديو دفعة واحدة). انتظر قليلاً ثم أرسل الباقي.",
-            reply_to_message_id=message.message_id,
-        )
-        return
-
-    job_queue.put((message.chat.id, message.message_id, message.video))
-
-
-def run_bot():
-    try:
-        bot.remove_webhook()
-    except Exception:
-        pass
-
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
-        except Exception as e:
-            print(f"Polling error: {e}")
-            time.sleep(5)
+    app.add_handler(conv_handler)
+    logger.info("Bot started...")
+    app.run_polling()
 
 
 if __name__ == "__main__":
-    threading.Thread(target=worker_loop, daemon=True).start()
-    threading.Thread(target=run_bot, daemon=True).start()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    main()
