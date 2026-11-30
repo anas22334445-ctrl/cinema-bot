@@ -1,1 +1,1 @@
-pip install flask yt-dlp
+pip install python-telegram-bot yt-dlp requests flask
