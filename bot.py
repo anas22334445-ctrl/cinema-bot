@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 # إعداد التوكنات والمجلدات
 # =========================
 # ضع BOT_TOKEN في متغيرات البيئة على الاستضافة المجانية (أو استبدل القيمة الافتراضية للتجربة)
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("9017293303:AAE3Rh4zQRBmir029OSiQiNcU9PD5LEeEkI", "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE")
 # اختياري: ضع ADMIN_ID (رقم حسابك في تيليجرام) لقصر استخدام البوت عليك فقط
 ADMIN_ID = os.environ.get("ADMIN_ID")
 
