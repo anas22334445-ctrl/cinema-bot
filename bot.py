@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 # إعداد التوكنات والمجلدات
 # =========================
 # ضع BOT_TOKEN في متغيرات البيئة على الاستضافة المجانية (أو استبدل القيمة الافتراضية للتجربة)
-BOT_TOKEN = os.environ.get("9017293303:AAE3Rh4zQRBmir029OSiQiNcU9PD5LEeEkI", "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9017293303:AAFNlcnn3af_eWsZ-WplxSQUA3HFQmnaHNQ")
 # اختياري: ضع ADMIN_ID (رقم حسابك في تيليجرام) لقصر استخدام البوت عليك فقط
 ADMIN_ID = os.environ.get("ADMIN_ID")
 
@@ -269,7 +269,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if not BOT_TOKEN or BOT_TOKEN == "9290361523:AAHpHGJAd673kpV2x2-yM3_L89PDrZc3ADo":
+    if not BOT_TOKEN or BOT_TOKEN == "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE":
         raise ValueError("يرجى تعيين BOT_TOKEN في متغيرات البيئة قبل التشغيل.")
 
     # تشغيل سيرفر /ping في Thread منفصل لإبقاء الاستضافة المجانية نشطة
